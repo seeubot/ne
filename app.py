@@ -179,17 +179,64 @@ def extract_streams(html):
     return {k: v for k, v in _STREAM_RE.findall(html)}
 
 
-def probe_direct(primary):
-    try:
-        status, loc = fetch_no_redirect(primary)
-        if 300 <= status < 400 and loc:
-            return loc, "redirect"
-    except Exception:
-        pass
+def _as_https_prepare(url):
+    """Turn .../d/<id>?...&action=watch into .../d/<id>?...&action=prepare."""
+    if "action=watch" in url:
+        return url.replace("action=watch", "action=prepare")
+    if "action=" not in url:
+        sep = "&" if "?" in url else "?"
+        return url + sep + "action=prepare"
+    return url
+
+
+def probe_direct(primary, timeout=8.0):
+    """
+    Try, in order:
+      1) prepare URL (action=prepare) — returns JSON or 302 to R2
+      2) watch URL (as given) with format=json
+      3) plain 302 Location from the base URL
+    Returns (direct_url_or_None, via).
+    """
+    candidates = []
+
+    # If it's a multi2download /d/ link, try prepare first
+    if "multi2download.store/d/" in primary:
+        candidates.append((_as_https_prepare(primary), "prepare"))
+    candidates.append((primary, "base"))
+
+    for url, label in candidates:
+        # 2a) 302 redirect Location
+        try:
+            status, loc = fetch_no_redirect(url, timeout=timeout)
+            if 300 <= status < 400 and loc:
+                return loc, f"redirect:{label}"
+        except Exception:
+            pass
+
+        # 2b) JSON body with {"url": "..."} after format=json
+        try:
+            sep = "&" if "?" in url else "?"
+            j = fetch_html(url + sep + "format=json", timeout=timeout)
+            try:
+                data = json.loads(j)
+                if isinstance(data, dict) and data.get("url"):
+                    return data["url"], f"json:{label}"
+            except Exception:
+                # sometimes prepare returns plain text with a URL
+                m = re.search(r'https?://[^\s"\']+r2\.cloudflarestorage\.com[^\s"\']+', j)
+                if m:
+                    return m.group(0), f"jsontext:{label}"
+        except Exception:
+            pass
+
     return None, None
 
 
 def resolve_stream(url):
+    """
+    Always try to leave res["primary"] set if ANY plausible link exists.
+    For /view/ pages, merge all dr1 + alt URLs and probe them.
+    """
     res = {"link": url, "sources": {}, "primary": None, "direct": None}
     try:
         page = fetch_html(url)
@@ -199,8 +246,11 @@ def resolve_stream(url):
     srcs = extract_streams(page)
     if srcs:
         res["sources"] = srcs
-        res["primary"] = (srcs.get("streamSrc1") or srcs.get("dbStreamSrc") or
-                          srcs.get("streamSrc2"))
+        # prefer prepare, then watch, then the rest
+        for key in ("prepareSrc", "streamSrc1", "dbStreamSrc", "streamSrc2"):
+            if key in srcs:
+                res["primary"] = srcs[key]
+                break
         if res["primary"]:
             res["direct"], _ = probe_direct(res["primary"])
         return res
@@ -209,11 +259,33 @@ def resolve_stream(url):
     cands = list(links.values())
     clean = [v["url"] for v in cands if v["host"] not in _INTERNAL_HOSTS]
     res["sources"] = {f"alt_{i}": u for i, u in enumerate(clean, 1)}
-    primary = next((u for u in clean if "dr1.multi2download" in u),
-                   clean[0] if clean else None)
-    res["primary"] = primary
-    if primary:
-        res["direct"], _ = probe_direct(primary)
+
+    # Build a priority list of candidates:
+    #   1) dr1.multi2download.store /d/ links (prepare-capable redirector)
+    #   2) any other multi2download mirror (pixeldra, reqinstant, etc.)
+    #   3) the rest of the clean list
+    prioritized = []
+    for u in clean:
+        if "multi2download.store/d/" in u:
+            prioritized.append(u)
+    for u in clean:
+        if "multi2download.store" in u and u not in prioritized:
+            prioritized.append(u)
+    for u in clean:
+        if u not in prioritized:
+            prioritized.append(u)
+
+    for cand in prioritized:
+        direct, via = probe_direct(cand)
+        if direct:
+            res["primary"] = cand
+            res["direct"] = direct
+            return res
+        # Even if probe failed, keep this as the primary so the user can
+        # still open it (NS Player handles the 302 redirect itself).
+        if res["primary"] is None:
+            res["primary"] = cand
+
     return res
 
 
