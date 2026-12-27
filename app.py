@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """
-app.py — complete movie scraper API + built-in web UI + web player + NS Player intent button.
+app.py — unified movie scraper + web UI.
+
+Supports:
+  • india4movies.cloud  → multicloudlinks → R2 signed URL
+  • mkvcinemas4.net     → filesdl → mkvcloud → /m.php → R2 signed URL
+
+Run:
+    python app.py --serve --host 0.0.0.0 --port 8000
+    python app.py --resolve "https://go.india4movies.cloud/..."
+    python app.py --resolve "https://mkvcinemas4.net/..."
 """
 
 import re, sys, os, json, html as _html, argparse
@@ -16,10 +25,13 @@ except Exception:
 
 try:
     from curl_cffi.requests import Session as CurlSession
+    from curl_cffi import requests as cc_requests
     HAS_CURL = True
 except ImportError:
     HAS_CURL = False
+    cc_requests = None
 
+# ---------------------------------------------------------------------------
 SITE_BASE = "https://go.india4movies.cloud"
 
 CLOUD_HOSTS = {
@@ -28,6 +40,7 @@ CLOUD_HOSTS = {
     "r2.cloudflarestorage.com", "hubcloud.cc", "gdtot.com", "filecrypt.cc",
     "gofile.io", "streamtape.com", "doodstream.com", "vidoza.net",
     "upstream.to", "mixdrop.co", "filemoon.sx", "voe.sx",
+    "r2.dev", "mkvcloud.net",
 }
 
 DOWNLOAD_TEXT_HINTS = re.compile(
@@ -40,7 +53,9 @@ MEDIA_EXT = re.compile(r"\.(mp4|mkv|webm|mov|m4v|avi|m3u8|mpd|ts)(?:\?.*)?$", re
 URL_RE = re.compile(r"""https?://[^\s"'<>\\]+""", re.IGNORECASE)
 _INTERNAL_HOSTS = {"new3.multicloudlinks.com", "multicloudlinks.com"}
 
-
+# ---------------------------------------------------------------------------
+# HTTP helpers
+# ---------------------------------------------------------------------------
 def _headers():
     return {
         "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -52,8 +67,20 @@ def _headers():
     }
 
 
-def fetch_html(url, timeout=20.0):
+def fetch_html(url, timeout=20.0, max_bytes=None):
     headers = _headers()
+    if max_bytes is not None:
+        with httpx.Client(headers=headers, timeout=timeout,
+                          follow_redirects=True, http2=True,
+                          trust_env=False) as c:
+            with c.stream("GET", url) as r:
+                r.raise_for_status()
+                buf = bytearray()
+                for chunk in r.iter_bytes(chunk_size=8192):
+                    buf.extend(chunk)
+                    if len(buf) >= max_bytes:
+                        break
+                return buf.decode("utf-8", errors="replace")
     if HAS_CURL:
         try:
             with CurlSession() as s:
@@ -64,7 +91,8 @@ def fetch_html(url, timeout=20.0):
         except Exception:
             pass
     with httpx.Client(headers=headers, timeout=timeout,
-                      follow_redirects=True, http2=True) as c:
+                      follow_redirects=True, http2=True,
+                      trust_env=False) as c:
         r = c.get(url)
         r.raise_for_status()
         return r.text
@@ -73,7 +101,8 @@ def fetch_html(url, timeout=20.0):
 def fetch_no_redirect(url, timeout=8.0):
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
     with httpx.Client(headers=headers, timeout=timeout,
-                      follow_redirects=False, http2=True) as c:
+                      follow_redirects=False, http2=True,
+                      trust_env=False) as c:
         with c.stream("GET", url) as r:
             status = r.status_code
             location = r.headers.get("location", "")
@@ -84,6 +113,9 @@ def fetch_no_redirect(url, timeout=8.0):
             return status, location
 
 
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
 def _is_cloud(host):
     host = host.lower().lstrip("www.")
     return any(host == c or host.endswith("." + c) for c in CLOUD_HOSTS)
@@ -100,7 +132,10 @@ def _safe_urljoin(base, href):
         return None
 
 
-def search_movies(query, timeout=15.0):
+# ===========================================================================
+# PROVIDER 1 — india4movies.cloud
+# ===========================================================================
+def search_india4movies(query, timeout=15.0):
     url = f"{SITE_BASE}/?s={quote_plus(query)}"
     try:
         html = fetch_html(url, timeout)
@@ -125,7 +160,7 @@ def search_movies(query, timeout=15.0):
     return results[:30]
 
 
-def extract_cloud_links(html, base_url):
+def extract_india4movies_links(html, base_url):
     results = OrderedDict()
 
     def add(url, text="", source=""):
@@ -166,7 +201,6 @@ def extract_cloud_links(html, base_url):
         absu = _safe_urljoin(base_url, src)
         if absu and _is_cloud(urlparse(absu).netloc.lower()):
             add(absu)
-
     return results
 
 
@@ -175,95 +209,49 @@ _STREAM_RE = re.compile(
 )
 
 
-def extract_streams(html):
+def extract_india4movies_streams(html):
     return {k: v for k, v in _STREAM_RE.findall(html)}
 
 
-def _as_https_prepare(url):
-    """Turn .../d/<id>?...&action=watch into .../d/<id>?...&action=prepare."""
-    if "action=watch" in url:
-        return url.replace("action=watch", "action=prepare")
-    if "action=" not in url:
-        sep = "&" if "?" in url else "?"
-        return url + sep + "action=prepare"
-    return url
-
-
-def probe_direct(primary, timeout=8.0):
-    """
-    Try, in order:
-      1) prepare URL (action=prepare) — returns JSON or 302 to R2
-      2) watch URL (as given) with format=json
-      3) plain 302 Location from the base URL
-    Returns (direct_url_or_None, via).
-    """
-    candidates = []
-
-    # If it's a multi2download /d/ link, try prepare first
+def _probe_direct_india4movies(primary, timeout=8.0):
     if "multi2download.store/d/" in primary:
-        candidates.append((_as_https_prepare(primary), "prepare"))
-    candidates.append((primary, "base"))
-
-    for url, label in candidates:
-        # 2a) 302 redirect Location
+        prepared = primary.replace("action=watch", "action=prepare")
         try:
-            status, loc = fetch_no_redirect(url, timeout=timeout)
+            status, loc = fetch_no_redirect(prepared, timeout=timeout)
             if 300 <= status < 400 and loc:
-                return loc, f"redirect:{label}"
+                return loc, "redirect:prepare"
         except Exception:
             pass
-
-        # 2b) JSON body with {"url": "..."} after format=json
-        try:
-            sep = "&" if "?" in url else "?"
-            j = fetch_html(url + sep + "format=json", timeout=timeout)
-            try:
-                data = json.loads(j)
-                if isinstance(data, dict) and data.get("url"):
-                    return data["url"], f"json:{label}"
-            except Exception:
-                # sometimes prepare returns plain text with a URL
-                m = re.search(r'https?://[^\s"\']+r2\.cloudflarestorage\.com[^\s"\']+', j)
-                if m:
-                    return m.group(0), f"jsontext:{label}"
-        except Exception:
-            pass
-
+    try:
+        status, loc = fetch_no_redirect(primary, timeout=timeout)
+        if 300 <= status < 400 and loc:
+            return loc, "redirect"
+    except Exception:
+        pass
     return None, None
 
 
-def resolve_stream(url):
-    """
-    Always try to leave res["primary"] set if ANY plausible link exists.
-    For /view/ pages, merge all dr1 + alt URLs and probe them.
-    """
+def resolve_india4movies_stream(url):
     res = {"link": url, "sources": {}, "primary": None, "direct": None}
     try:
         page = fetch_html(url)
     except Exception:
         return res
 
-    srcs = extract_streams(page)
+    srcs = extract_india4movies_streams(page)
     if srcs:
         res["sources"] = srcs
-        # prefer prepare, then watch, then the rest
-        for key in ("prepareSrc", "streamSrc1", "dbStreamSrc", "streamSrc2"):
-            if key in srcs:
-                res["primary"] = srcs[key]
-                break
+        res["primary"] = (srcs.get("streamSrc1") or srcs.get("dbStreamSrc") or
+                          srcs.get("prepareSrc") or srcs.get("streamSrc2"))
         if res["primary"]:
-            res["direct"], _ = probe_direct(res["primary"])
+            res["direct"], _ = _probe_direct_india4movies(res["primary"])
         return res
 
-    links = extract_cloud_links(page, url)
+    links = extract_india4movies_links(page, url)
     cands = list(links.values())
     clean = [v["url"] for v in cands if v["host"] not in _INTERNAL_HOSTS]
     res["sources"] = {f"alt_{i}": u for i, u in enumerate(clean, 1)}
 
-    # Build a priority list of candidates:
-    #   1) dr1.multi2download.store /d/ links (prepare-capable redirector)
-    #   2) any other multi2download mirror (pixeldra, reqinstant, etc.)
-    #   3) the rest of the clean list
     prioritized = []
     for u in clean:
         if "multi2download.store/d/" in u:
@@ -276,20 +264,17 @@ def resolve_stream(url):
             prioritized.append(u)
 
     for cand in prioritized:
-        direct, via = probe_direct(cand)
+        direct, via = _probe_direct_india4movies(cand)
         if direct:
             res["primary"] = cand
             res["direct"] = direct
             return res
-        # Even if probe failed, keep this as the primary so the user can
-        # still open it (NS Player handles the 302 redirect itself).
         if res["primary"] is None:
             res["primary"] = cand
-
     return res
 
 
-def extract_movie_metadata(html, base_url):
+def extract_metadata(html, base_url):
     meta = {"url": base_url, "title": None, "year": None, "language": None,
             "plot": None, "poster": None}
     if HAS_SELECTOLAX:
@@ -315,60 +300,283 @@ def extract_movie_metadata(html, base_url):
     return meta
 
 
+# ===========================================================================
+# PROVIDER 2 — MKVCinemas (filesdl → mkvcloud → /m.php → R2)
+# ===========================================================================
+def _get_cc(url, referer=None, follow=False, timeout=20):
+    """curl_cffi GET — the Chrome impersonation defeats filesdl.live Cloudflare."""
+    if not HAS_CURL:
+        raise RuntimeError("curl_cffi not installed")
+    headers = {}
+    if referer:
+        headers["Referer"] = referer
+    return cc_requests.get(url, headers=headers, impersonate="chrome124",
+                           timeout=timeout, allow_redirects=follow)
+
+
+def extract_filesdl_url(post_html, post_url):
+    for m in re.finditer(r'<a\b[^>]*href=["\']([^"\']+)["\']', post_html, re.I):
+        href = m.group(1)
+        if "filesdl." in href and "/view/" in href:
+            return urljoin(post_url, href)
+    return None
+
+
+def parse_filesdl_anchors(filesdl_html):
+    """Return 18-anchor list grouped into 6 quality triples."""
+    anchor_re = re.compile(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', re.I | re.S)
+    rows = []
+    for m in anchor_re.finditer(filesdl_html):
+        href = m.group(1)
+        text = _html.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))
+        text = re.sub(r"\s+", " ", text).strip().upper()
+        if any(k in text for k in ("HUBCLOUD", "GDFLIX", "VCLOUD")):
+            rows.append({"label": text, "url": href})
+
+    groups = []
+    for i in range(0, len(rows), 3):
+        trio = rows[i:i + 3]
+        if len(trio) < 3:
+            break
+        groups.append({"mirrors": trio})
+    return groups
+
+
+def parse_mkvcloud_servers(mkvcloud_html, base_url="https://mkvcloud.net/"):
+    servers = []
+    for m in re.finditer(
+        r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>.*?SERVER\s*(\d)',
+        mkvcloud_html, re.I | re.S):
+        servers.append({"label": f"SERVER {m.group(2)}",
+                        "url": urljoin(base_url, m.group(1))})
+    if not servers:
+        for m in re.finditer(r'href=["\'](/m\d*\.php\?id=[^"\']+)["\']',
+                             mkvcloud_html):
+            servers.append({"label": "SERVER", "url": urljoin(base_url, m.group(1))})
+    return servers
+
+
+def resolve_mkv_server(m_url, referer=None):
+    try:
+        r = _get_cc(m_url, referer=referer, follow=False)
+        loc = r.headers.get("location", "")
+        if 300 <= r.status_code < 400 and loc:
+            return loc
+        m = re.search(r'href=["\'](https?://[^"\']+\.(?:mkv|mp4)[^"\']*)["\']',
+                      r.text, re.I)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def quality_from_filename(url):
+    name = url.rsplit("/", 1)[-1]
+    name = re.sub(r"^\d+_", "", name).replace("(", "").replace(")", "").replace("_", " ")
+    res = re.search(r"(2160p|1080p|720p|480p)", name, re.I)
+    codec = "HEVC" if re.search(r"(hevc|x265)", name, re.I) else ""
+    q = (res.group(1).lower() if res else "?")
+    if codec:
+        q += " " + codec
+    return q
+
+
+def scan_mkvcinemas(post_url):
+    r = _get_cc(post_url, follow=True)
+    filesdl_url = extract_filesdl_url(r.text, post_url)
+    if not filesdl_url:
+        return {"post": post_url, "qualities": [], "error": "no filesdl link"}
+
+    r2 = _get_cc(filesdl_url, referer=post_url, follow=True)
+    if r2.status_code != 200:
+        return {"post": post_url, "filesdl": filesdl_url,
+                "qualities": [], "error": f"filesdl HTTP {r2.status_code}"}
+
+    groups = parse_filesdl_anchors(r2.text)
+    final = []
+    for g in groups:
+        resolved = []
+        for mirror in g["mirrors"]:
+            url = mirror["url"]
+            if "mkvcloud.net" not in url:
+                continue  # Cloudflare-gated mirrors; skip for now
+            try:
+                mv = _get_cc(url, referer=filesdl_url, follow=True)
+                if mv.status_code != 200:
+                    continue
+                for s in parse_mkvcloud_servers(mv.text):
+                    direct = resolve_mkv_server(s["url"],
+                                                referer="https://mkvcloud.net/")
+                    if direct:
+                        resolved.append({"server": s["label"],
+                                         "direct": direct,
+                                         "via": s["url"]})
+                        break
+            except Exception:
+                continue
+        if resolved:
+            q = quality_from_filename(resolved[0]["direct"])
+        else:
+            q = "2160p"
+        final.append({"quality": q, "streams": resolved})
+
+    return {"post": post_url, "filesdl": filesdl_url, "qualities": final}
+
+
+# ===========================================================================
+# Provider dispatcher — /api/scan automatically picks the right resolver
+# ===========================================================================
+def detect_provider(url):
+    host = urlparse(url).netloc.lower()
+    if "india4movies" in host:
+        return "india4movies"
+    if "mkvcinemas" in host:
+        return "mkvcinemas"
+    return None
+
+
+def scan_url(url):
+    """Unified scan — returns {metadata, links} where each link has
+    {url, text, stream: {primary, direct}}."""
+    provider = detect_provider(url)
+
+    if provider == "mkvcinemas":
+        data = scan_mkvcinemas(url)
+        links = []
+        for q in data.get("qualities", []):
+            for s in q.get("streams", []):
+                links.append({
+                    "url": s["via"],
+                    "text": f"{q['quality']} · {s['server']}",
+                    "stream": {
+                        "primary": s["via"],
+                        "direct": s["direct"],
+                    },
+                })
+        # post page metadata
+        try:
+            r = _get_cc(url, follow=True)
+            meta = extract_metadata(r.text, url)
+        except Exception:
+            meta = {"url": url}
+        return {"metadata": meta, "links": links}
+
+    # default: india4movies
+    html = fetch_html(url)
+    meta = extract_metadata(html, url)
+    links = []
+    for e in extract_india4movies_links(html, url).values():
+        r = resolve_india4movies_stream(e["url"])
+        links.append({"url": e["url"], "text": e["text"], "stream": r})
+    return {"metadata": meta, "links": links}
+
+
+def search_all(query):
+    """Search both providers — india4movies first (existing), then mkvcinemas."""
+    results = search_india4movies(query)
+    # MKVCinemas search — simple WP search endpoint
+    try:
+        r = _get_cc(f"https://mkvcinemas4.net/?s={quote_plus(query)}", follow=True)
+        if r.status_code == 200 and HAS_SELECTOLAX:
+            tree = HTMLParser(r.text)
+            seen = {x["url"] for x in results}
+            for art in tree.css("article, .post"):
+                a = (art.css_first("h1.entry-title a") or
+                     art.css_first("h2.entry-title a") or
+                     art.css_first("a"))
+                if not a:
+                    continue
+                href = a.attributes.get("href", "")
+                title = _html.unescape(a.text(separator=" ").strip())
+                img = art.css_first("img")
+                image = img.attributes.get("src", "") if img else ""
+                u = _safe_urljoin("https://mkvcinemas4.net/", href)
+                if u and title and u not in seen:
+                    seen.add(u)
+                    results.append({"title": title, "url": u,
+                                    "image": image, "provider": "mkvcinemas"})
+    except Exception:
+        pass
+    return results[:50]
+
+
+# ===========================================================================
+# Web UI
+# ===========================================================================
 INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Movie Scraper + Player</title>
-<link href="https://cdn.jsdelivr.net/npm/artplayer/dist/artplayer.css" rel="stylesheet" />
 <style>
-  body { font-family: system-ui, sans-serif; background:#111; color:#eee; margin:0; padding:20px; }
-  .wrap { max-width: 1000px; margin: 0 auto; }
-  h1 { font-size: 20px; margin: 0 0 16px; color:#f97316; }
-  .row { display: flex; gap: 8px; margin-bottom: 16px; }
-  input[type=text] { flex: 1; padding: 10px; border-radius: 6px; border: 1px solid #333;
-                     background: #000; color: #eee; font-size: 14px; }
-  button { padding: 10px 18px; border: 0; border-radius: 6px; background: #f97316;
-           color: #fff; font-weight: 600; cursor: pointer; font-size: 14px; }
-  button:disabled { opacity: .5; cursor: wait; }
-  .msg { color:#fbbf24; font-size:13px; margin-bottom:12px; min-height:18px; }
-  .player-wrap { aspect-ratio: 16/9; background: #000; border-radius: 10px;
-                 overflow: hidden; margin-bottom: 20px; position: relative; }
-  .artplayer-app { width: 100%; height: 100%; }
-  .meta { background:#1a1a1a; padding:14px; border-radius:8px; margin-bottom:16px; display:flex; gap:14px; }
-  .meta img { width: 100px; border-radius:6px; }
-  .meta .title { font-size:18px; font-weight:700; color:#fff; margin-bottom:6px; }
-  .meta .sub { color:#aaa; font-size:13px; }
-  .links { list-style:none; padding:0; margin:0; }
-  .link { background:#1a1a1a; padding:12px; border-radius:8px; margin-bottom:8px; display:flex; align-items:center; gap:10px; }
-  .link .label { flex: 1; }
-  .link .url { font-family: ui-monospace, monospace; font-size:11px; color:#888; word-break: break-all; margin-top:4px; }
-  .link .actions { display: flex; gap: 6px; }
-  .link .play { background:#22c55e; color:#000; padding:6px 12px; border-radius:5px; font-size:12px; font-weight:700; cursor:pointer; border:0; }
-  .link .ns { background:#3b82f6; color:#fff; padding:6px 12px; border-radius:5px; font-size:12px; font-weight:700; cursor:pointer; border:0; text-decoration:none; display:inline-block; }
-  .spinner { display:inline-block; width:16px; height:16px; border:2px solid #555; border-top-color:#f97316; border-radius:50%; animation:spin 1s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .err { color:#f87171; }
-  .res-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-top: 10px; }
-  .res-card { background:#1a1a1a; border-radius:8px; overflow:hidden; cursor:pointer; }
-  .res-card img { width:100%; aspect-ratio:2/3; object-fit:cover; background:#000; }
-  .res-card .t { padding:8px; font-size:12px; }
+  :root { --bg:#0d0d0d; --surface:#1a1a1a; --border:#2a2a2a; --text:#f0f0f0;
+          --muted:#a0a0a0; --accent:#f97316; --green:#22c55e; --blue:#3b82f6; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+         background:var(--bg); color:var(--text); min-height:100vh; padding:16px;
+         display:flex; justify-content:center; }
+  .app { width:100%; max-width:1100px; display:flex; flex-direction:column; gap:20px; }
+  header { display:flex; align-items:center; gap:12px; padding-bottom:8px;
+           border-bottom:1px solid var(--border); }
+  header h1 { font-size:20px; font-weight:700; color:var(--accent); }
+  .search-row { display:flex; gap:8px; flex-wrap:wrap; }
+  .search-row input { flex:1 1 240px; min-width:0; padding:12px 16px;
+    border-radius:10px; border:1px solid var(--border); background:#000;
+    color:var(--text); font-size:15px; outline:none; }
+  .btn { padding:12px 22px; border:0; border-radius:10px; background:var(--accent);
+         color:#fff; font-weight:600; font-size:15px; cursor:pointer; }
+  .btn:disabled { opacity:.5; cursor:wait; }
+  .msg { color:var(--muted); font-size:13px; min-height:18px; display:flex;
+         align-items:center; gap:8px; }
+  .msg.err { color:#f87171; } .msg.ok { color:var(--green); }
+  .spinner { width:14px; height:14px; border:2px solid #444; border-top-color:var(--accent);
+             border-radius:50%; animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .player-box { width:100%; aspect-ratio:16/9; background:#000;
+                border-radius:10px; overflow:hidden; }
+  .artplayer-app { width:100%; height:100%; }
+  .results-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr));
+                  gap:12px; }
+  .result-card { background:var(--surface); border-radius:10px; overflow:hidden;
+                 cursor:pointer; display:flex; flex-direction:column; }
+  .result-card img { width:100%; aspect-ratio:2/3; object-fit:cover; background:#000; }
+  .result-card .title { padding:8px 10px; font-size:12px; line-height:1.3; }
+  .meta-card { background:var(--surface); border-radius:10px; padding:14px;
+               display:flex; gap:12px; flex-wrap:wrap; }
+  .meta-card img { width:100px; height:150px; object-fit:cover; border-radius:6px; }
+  .meta-text { flex:1; min-width:200px; }
+  .meta-title { font-size:17px; font-weight:700; margin-bottom:6px; }
+  .meta-sub { color:var(--muted); font-size:13px; line-height:1.5; }
+  .link-list { list-style:none; display:flex; flex-direction:column; gap:10px; }
+  .link-row { background:var(--surface); border-radius:10px; padding:12px 14px;
+              display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+  .link-row .info { flex:1 1 200px; min-width:0; }
+  .link-row .label { font-weight:600; font-size:14px; word-break:break-word; }
+  .link-row .direct { font-family:ui-monospace,monospace; font-size:11px;
+                      color:var(--green); word-break:break-all; margin-top:4px; }
+  .link-row .actions { display:flex; gap:8px; }
+  .btn-sm { padding:8px 14px; border:0; border-radius:8px; font-size:12px;
+            font-weight:700; cursor:pointer; text-decoration:none;
+            display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
+  .btn-web { background:var(--green); color:#000; }
+  .btn-ns  { background:var(--blue);  color:#fff; }
+  .empty { color:var(--muted); text-align:center; padding:40px 20px; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>🎬 Movie Scraper + Player</h1>
-  <div class="row">
-    <input id="q" type="text" placeholder="Search movie… (e.g. Aakasamlo Oka Tara)" onkeydown="if(event.key==='Enter') doSearch()">
-    <button id="searchBtn" onclick="doSearch()">Search</button>
+<div class="app">
+  <header><h1>🎬 Movie Scraper + Player</h1></header>
+  <div class="search-row">
+    <input id="q" type="text" placeholder="Search movie… (e.g. Aakasamlo Oka Tara)"
+           onkeydown="if(event.key==='Enter') doSearch()">
+    <button id="searchBtn" class="btn" onclick="doSearch()">Search</button>
   </div>
   <div class="msg" id="msg"></div>
+  <div class="player-box"><div class="artplayer-app" id="player"></div></div>
   <div id="results"></div>
-
-  <div class="player-wrap" style="margin-top:20px;">
-    <div class="artplayer-app" id="player"></div>
-  </div>
   <div id="detail"></div>
 </div>
 
@@ -378,52 +586,53 @@ let art = null;
 function initPlayer(url, title) {
   if (art) { art.destroy(false); art = null; }
   art = new Artplayer({
-    container: '#player', url: url, title: title || '', theme: '#f97316',
-    volume: 1.0, autoplay: false, pip: true, setting: true, fullscreen: true,
-    fullscreenWeb: true, hotkey: true, playbackRate: true, aspectRatio: true,
-    miniProgressBar: true, moreVideoAttr: { preload: 'metadata' },
-  });
-  art.on('error', () => {
-    document.getElementById('msg').innerHTML =
-      '<span class="err">Player error — URL may be expired. Re-scan.</span>';
+    container:'#player', url:url, title:title||'', theme:'#f97316',
+    volume:1.0, autoplay:false, pip:true, setting:true, fullscreen:true,
+    fullscreenWeb:true, hotkey:true, playbackRate:true, aspectRatio:true,
+    miniProgressBar:true, moreVideoAttr:{preload:'metadata'},
   });
 }
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 }
-function showMsg(html) { document.getElementById('msg').innerHTML = html; }
-
+function setMsg(text, isError, isSpinner) {
+  const el = document.getElementById('msg');
+  if (isSpinner) el.innerHTML = '<span class="spinner"></span> ' + escapeHtml(text);
+  else el.textContent = text;
+  el.className = 'msg' + (isError ? ' err' : ' ok');
+}
 async function doSearch() {
   const q = document.getElementById('q').value.trim();
   if (!q) return;
   document.getElementById('searchBtn').disabled = true;
-  showMsg('<span class="spinner"></span> Searching…');
+  setMsg('Searching…', false, true);
   document.getElementById('results').innerHTML = '';
   document.getElementById('detail').innerHTML = '';
   try {
     const r = await fetch('/api/search?q=' + encodeURIComponent(q));
     const data = await r.json();
-    if (!data.results || !data.results.length) { showMsg('No results.'); return; }
-    let html = '<div class="res-grid">';
+    if (!data.results || !data.results.length) { setMsg('No results.', true); return; }
+    let html = '<div class="results-grid">';
     data.results.forEach((res, i) => {
-      html += `<div class="res-card" onclick="openResult(${i})">
-        <img src="${escapeHtml(res.image || '')}" />
-        <div class="t">${escapeHtml(res.title)}</div>
+      html += `<div class="result-card" onclick="openResult(${i})">
+        <img src="${escapeHtml(res.image || '')}" loading="lazy">
+        <div class="title">${escapeHtml(res.title)}</div>
       </div>`;
     });
     html += '</div>';
     document.getElementById('results').innerHTML = html;
     window._searchResults = data.results;
-    showMsg(data.results.length + ' results — click one');
-  } catch (e) { showMsg('<span class="err">Error: ' + escapeHtml(e.message) + '</span>'); }
+    setMsg(data.results.length + ' results — click one');
+  } catch (e) { setMsg('Error: ' + e.message, true); }
   finally { document.getElementById('searchBtn').disabled = false; }
 }
-
 async function openResult(idx) {
   const res = window._searchResults[idx];
-  showMsg('<span class="spinner"></span> Scanning & resolving links…');
+  setMsg('Scanning & resolving links…', false, true);
   document.getElementById('detail').innerHTML =
-    `<div class="meta"><img src="${escapeHtml(res.image || '')}" /><div><div class="title">${escapeHtml(res.title)}</div><div class="sub">${escapeHtml(res.url)}</div></div></div>`;
+    `<div class="meta-card"><img src="${escapeHtml(res.image||'')}">
+       <div class="meta-text"><div class="meta-title">${escapeHtml(res.title)}</div>
+       <div class="meta-sub">${escapeHtml(res.url)}</div></div></div>`;
   try {
     const r = await fetch('/api/scan?url=' + encodeURIComponent(res.url));
     const data = await r.json();
@@ -431,44 +640,46 @@ async function openResult(idx) {
     let html = '';
     if (data.metadata) {
       const m = data.metadata;
-      html += `<div class="meta">${m.poster ? `<img src="${escapeHtml(m.poster)}"/>` : ''}
-        <div><div class="title">${escapeHtml(m.title || res.title)}</div>
-        <div class="sub">${[m.year && 'Year: '+m.year, m.language && 'Lang: '+m.language].filter(Boolean).join(' • ')}</div></div></div>`;
+      html += `<div class="meta-card">${m.poster?`<img src="${escapeHtml(m.poster)}">`:''}
+        <div class="meta-text"><div class="meta-title">${escapeHtml(m.title||res.title)}</div>
+        <div class="meta-sub">${[m.year&&'Year: '+m.year, m.language&&'Language: '+m.language].filter(Boolean).join(' • ')}</div>
+        </div></div>`;
     }
     if (data.links && data.links.length) {
-      html += '<ul class="links">';
+      html += '<ul class="link-list">';
       data.links.forEach((l, i) => {
         const s = l.stream || {};
         const direct = s.direct || '';
         const primary = s.primary || '';
         const playable = direct || primary;
         const scheme = playable.startsWith('https') ? 'https' : 'http';
-        const intentHref = `intent://${playable.replace(/^https?:\/\//, '')}#Intent;scheme=${scheme};package=com.genuine.leone;end`;
-        html += `<li class="link">
-          <div class="label"><strong>${escapeHtml(l.text || l.url)}</strong>
-            ${direct ? `<div class="url" style="color:#22c55e">▶ ${escapeHtml(direct)}</div>` : ''}
+        const intentHref = `intent://${playable.replace(/^https?:\/\//,'')}#Intent;scheme=${scheme};package=com.genuine.leone;end`;
+        html += `<li class="link-row">
+          <div class="info"><div class="label">${escapeHtml(l.text||l.url)}</div>
+            ${direct?`<div class="direct">▶ ${escapeHtml(direct)}</div>`:''}
           </div>
           <div class="actions">
-            ${playable ? `<button class="play" onclick="playLink(${i})">▶ Web</button>` : ''}
-            ${playable ? `<a class="ns" href="${escapeHtml(intentHref)}" target="_blank">▶ NS</a>` : ''}
+            ${playable?`<button class="btn-sm btn-web" onclick="playLink(${i})">▶ Web</button>`:''}
+            ${playable?`<a class="btn-sm btn-ns" href="${escapeHtml(intentHref)}" target="_blank">▶ NS</a>`:''}
           </div></li>`;
       });
       html += '</ul>';
       window._links = data.links;
       window._meta = data.metadata;
-    } else { html += '<div class="err">No download links found.</div>'; }
+    } else {
+      html += '<div class="empty">No download links found.</div>';
+    }
     document.getElementById('detail').innerHTML = html;
-    showMsg('✓ ' + data.links.length + ' links — click ▶ Web or ▶ NS');
-  } catch (e) { showMsg('<span class="err">Error: ' + escapeHtml(e.message) + '</span>'); }
+    setMsg('✓ ' + data.links.length + ' links — click ▶ Web or ▶ NS');
+  } catch (e) { setMsg('Error: ' + e.message, true); }
 }
-
 function playLink(idx) {
   const l = window._links[idx];
   const s = l.stream || {};
   const url = s.direct || s.primary;
   if (!url) return;
   initPlayer(url, (window._meta && window._meta.title) || l.text || '');
-  document.querySelector('.player-wrap').scrollIntoView({ behavior: 'smooth' });
+  document.querySelector('.player-box').scrollIntoView({behavior:'smooth'});
 }
 </script>
 </body>
@@ -476,6 +687,9 @@ function playLink(idx) {
 """
 
 
+# ===========================================================================
+# Flask server
+# ===========================================================================
 def run_server(port, host):
     from flask import Flask, request, jsonify, Response
     app = Flask(__name__)
@@ -493,7 +707,7 @@ def run_server(port, host):
         q = request.args.get("q", "").strip()
         if not q:
             return jsonify({"error": "missing q"}), 400
-        return jsonify({"results": search_movies(q)})
+        return jsonify({"results": search_all(q)})
 
     @app.route("/api/scan")
     def api_scan():
@@ -501,26 +715,54 @@ def run_server(port, host):
         if not url:
             return jsonify({"error": "missing url"}), 400
         try:
-            html = fetch_html(url)
+            data = scan_url(url)
         except Exception as e:
             return jsonify({"error": str(e)}), 502
-        meta = extract_movie_metadata(html, url)
-        links = extract_cloud_links(html, url)
-        out = []
-        for e in links.values():
-            r = resolve_stream(e["url"])
-            out.append({"url": e["url"], "text": e["text"], "stream": r})
-        return jsonify({"metadata": meta, "links": out})
+        return jsonify(data)
 
-    print(f"Starting API+UI on {host}:{port}")
+    print(f"Starting server on {host}:{port}")
     app.run(host=host, port=port, threaded=True)
 
 
-if __name__ == "__main__":
+# ===========================================================================
+# CLI
+# ===========================================================================
+def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("url", nargs="?")
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)))
+    ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
+
     if args.serve:
         run_server(args.port, args.host)
+        return
+
+    if not args.url:
+        ap.error("url required unless --serve")
+
+    data = scan_url(args.url)
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+
+    print("=" * 78)
+    print("METADATA")
+    for k, v in data.get("metadata", {}).items():
+        print(f"  {k:10s}: {v}")
+    print("=" * 78)
+    print(f"LINKS ({len(data.get('links', []))})")
+    for i, l in enumerate(data.get("links", []), 1):
+        print(f"\n[{i:02d}] {l.get('text','')}")
+        print(f"     page   : {l['url']}")
+        s = l.get("stream") or {}
+        if s.get("direct"):
+            print(f"     direct : {s['direct']}")
+        elif s.get("primary"):
+            print(f"     primary: {s['primary']}")
+
+
+if __name__ == "__main__":
+    main()
