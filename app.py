@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-app.py — unified movie scraper + web UI + PC VLC launcher.
+app.py — unified movie scraper + web UI.
 
 Supports:
   • india4movies.cloud  → multicloudlinks → R2 signed URL
@@ -11,11 +11,9 @@ Endpoints:
   /                     web UI
   /api/search?q=...     merged search across providers (relevance-ranked)
   /api/scan?url=...     auto-routes to the right provider
-  /api/vlc?url=&title=  launch VLC on the PC that hosts this server
 """
 
 import re, sys, os, json, html as _html, argparse
-import subprocess, shutil
 from urllib.parse import urljoin, urldefrag, urlparse, quote_plus
 from collections import OrderedDict
 import httpx
@@ -55,7 +53,6 @@ DOWNLOAD_TEXT_HINTS = re.compile(
 MEDIA_EXT = re.compile(r"\.(mp4|mkv|webm|mov|m4v|avi|m3u8|mpd|ts)(?:\?.*)?$", re.IGNORECASE)
 URL_RE = re.compile(r"""https?://[^\s"'<>\\]+""", re.IGNORECASE)
 _INTERNAL_HOSTS = {"new3.multicloudlinks.com", "multicloudlinks.com"}
-
 
 # ---------------------------------------------------------------------------
 # HTTP helpers
@@ -319,7 +316,6 @@ def _get_cc(url, referer=None, follow=False, timeout=20):
 
 
 def search_mkvcinemas(query, timeout=20.0):
-    """Query mkvcinemas4.net WordPress search."""
     url = f"https://mkvcinemas4.net/?s={quote_plus(query)}"
     try:
         r = _get_cc(url, follow=True, timeout=timeout)
@@ -458,39 +454,6 @@ def scan_mkvcinemas(post_url):
 
 
 # ===========================================================================
-# PC VLC launcher
-# ===========================================================================
-def _find_vlc():
-    for p in (r"C:\Program Files\VideoLAN\VLC\vlc.exe",
-              r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
-              "/usr/bin/vlc", "/usr/local/bin/vlc",
-              "/Applications/VLC.app/Contents/MacOS/VLC"):
-        if os.path.isfile(p):
-            return p
-    return shutil.which("vlc")
-
-
-def launch_vlc(url, title=""):
-    vlc = _find_vlc()
-    if not vlc:
-        return False, "VLC not found on the server host"
-    args = [vlc, "--no-video-title-show", url]
-    if title:
-        args = [vlc, f"--meta-title={title}", "--no-video-title-show", url]
-    try:
-        flags = 0
-        if os.name == "nt":
-            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen(args, creationflags=flags,
-                         stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL,
-                         stdin=subprocess.DEVNULL)
-        return True, "VLC launched"
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
-
-
-# ===========================================================================
 # Provider dispatch + relevance-ranked search
 # ===========================================================================
 def detect_provider(url):
@@ -532,7 +495,6 @@ def scan_url(url):
 
 
 def _relevance(title, query):
-    """Higher is better. Prefers exact phrase / word-boundary match."""
     t = title.lower()
     q = query.lower().strip()
     if not q:
@@ -549,7 +511,6 @@ def _relevance(title, query):
 
 
 def search_all(query):
-    """Search all providers, then interleave by relevance."""
     all_results = []
     for r in search_india4movies(query):
         r["provider"] = "india4movies"
@@ -559,7 +520,6 @@ def search_all(query):
         r["_score"] = _relevance(r.get("title", ""), query)
         all_results.append(r)
 
-    # stable sort by score desc, then by provider interleave for ties
     all_results.sort(key=lambda x: (-x["_score"],
                                     0 if x.get("provider") == "india4movies" else 1))
     for r in all_results:
@@ -634,7 +594,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
   .btn-web { background:var(--green); color:#000; }
   .btn-ns  { background:var(--blue);  color:#fff; }
-  .btn-pc  { background:var(--purple); color:#fff; }
+  .btn-copy { background:var(--purple); color:#fff; }
   .empty { color:var(--muted); text-align:center; padding:40px 20px; }
 </style>
 </head>
@@ -736,7 +696,7 @@ async function openResult(idx) {
           <div class="actions">
             ${playable?`<button class="btn-sm btn-web" onclick="playLink(${i})">▶ Web</button>`:''}
             ${playable?`<a class="btn-sm btn-ns" href="${escapeHtml(intentHref)}" target="_blank">▶ NS</a>`:''}
-            ${playable?`<button class="btn-sm btn-pc" onclick="playOnPc(${i})">🖥️ PC</button>`:''}
+            ${playable?`<button class="btn-sm btn-copy" onclick="copyUrl(${i})">📋 Copy</button>`:''}
           </div></li>`;
       });
       html += '</ul>';
@@ -746,7 +706,7 @@ async function openResult(idx) {
       html += '<div class="empty">No download links found.</div>';
     }
     document.getElementById('detail').innerHTML = html;
-    setMsg('✓ ' + data.links.length + ' links — click ▶ Web, ▶ NS, or 🖥️ PC');
+    setMsg('✓ ' + data.links.length + ' links — click ▶ Web, ▶ NS, or 📋 Copy');
   } catch (e) { setMsg('Error: ' + e.message, true); }
 }
 function playLink(idx) {
@@ -757,21 +717,28 @@ function playLink(idx) {
   initPlayer(url, (window._meta && window._meta.title) || l.text || '');
   document.querySelector('.player-box').scrollIntoView({behavior:'smooth'});
 }
-function playOnPc(idx) {
+function copyUrl(idx) {
   const l = window._links[idx];
   const s = l.stream || {};
   const url = s.direct || s.primary;
   if (!url) return;
-  const title = (window._meta && window._meta.title) || l.text || '';
-  setMsg('Launching VLC on the server PC…', false, true);
-  fetch('/api/vlc?url=' + encodeURIComponent(url) +
-        '&title=' + encodeURIComponent(title))
-    .then(r => r.json())
-    .then(d => {
-      if (d.ok) setMsg('✓ VLC launched on PC — check your taskbar');
-      else setMsg('VLC failed: ' + d.message, true);
-    })
-    .catch(e => setMsg('Request failed: ' + e.message, true));
+  const done = () => setMsg('✓ URL copied to clipboard');
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); }
+    catch { setMsg('Copy failed — long-press the URL and copy manually', true); }
+    document.body.removeChild(ta);
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(url).then(done).catch(fallback);
+  } else {
+    fallback();
+  }
 }
 </script>
 </body>
@@ -811,17 +778,6 @@ def run_server(port, host):
         except Exception as e:
             return jsonify({"error": str(e)}), 502
         return jsonify(data)
-
-    @app.route("/api/vlc")
-    def api_vlc():
-        url = request.args.get("url", "").strip()
-        title = request.args.get("title", "").strip()
-        if not url:
-            return jsonify({"ok": False, "error": "missing url"}), 400
-        if not url.lower().startswith(("http://", "https://")):
-            return jsonify({"ok": False, "error": "url must be http(s)"}), 400
-        ok, msg = launch_vlc(url, title)
-        return jsonify({"ok": ok, "message": msg}), (200 if ok else 500)
 
     print(f"Starting server on {host}:{port}")
     app.run(host=host, port=port, threaded=True)
