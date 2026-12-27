@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-app.py — complete movie scraper API + built-in web UI + web player + external player intents.
+app.py — complete movie scraper API + built-in web UI + web player + NS Player intent button.
 """
 
 import re, sys, os, json, html as _html, argparse
@@ -274,7 +274,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .link .url { font-family: ui-monospace, monospace; font-size:11px; color:#888; word-break: break-all; margin-top:4px; }
   .link .actions { display: flex; gap: 6px; }
   .link .play { background:#22c55e; color:#000; padding:6px 12px; border-radius:5px; font-size:12px; font-weight:700; cursor:pointer; border:0; }
-  .link .ns { background:#3b82f6; color:#fff; padding:6px 12px; border-radius:5px; font-size:12px; font-weight:700; cursor:pointer; border:0; text-decoration:none; }
+  .link .ns { background:#3b82f6; color:#fff; padding:6px 12px; border-radius:5px; font-size:12px; font-weight:700; cursor:pointer; border:0; text-decoration:none; display:inline-block; }
   .spinner { display:inline-block; width:16px; height:16px; border:2px solid #555; border-top-color:#f97316; border-radius:50%; animation:spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .err { color:#f87171; }
@@ -370,13 +370,15 @@ async function openResult(idx) {
         const direct = s.direct || '';
         const primary = s.primary || '';
         const playable = direct || primary;
+        const scheme = playable.startsWith('https') ? 'https' : 'http';
+        const intentHref = `intent://${playable.replace(/^https?:\/\//, '')}#Intent;scheme=${scheme};package=com.genuine.leone;end`;
         html += `<li class="link">
           <div class="label"><strong>${escapeHtml(l.text || l.url)}</strong>
             ${direct ? `<div class="url" style="color:#22c55e">▶ ${escapeHtml(direct)}</div>` : ''}
           </div>
           <div class="actions">
             ${playable ? `<button class="play" onclick="playLink(${i})">▶ Web</button>` : ''}
-            ${playable ? `<a class="ns" href="nsplayer://${encodeURIComponent(playable).replace(/%2F/g,'/')}" target="_blank">▶ NS</a>` : ''}
+            ${playable ? `<a class="ns" href="${escapeHtml(intentHref)}" target="_blank">▶ NS</a>` : ''}
           </div></li>`;
       });
       html += '</ul>';
