@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """
-app.py — unified movie scraper + web UI.
+app.py — unified movie scraper + web UI + PC VLC launcher.
 
 Supports:
   • india4movies.cloud  → multicloudlinks → R2 signed URL
   • mkvcinemas4.net     → filesdl → mkvcloud → /m.php → R2 signed URL
 
-Run:
-    python app.py --serve --host 0.0.0.0 --port 8000
-    python app.py --resolve "https://go.india4movies.cloud/..."
-    python app.py --resolve "https://mkvcinemas4.net/..."
+Endpoints:
+  /health
+  /                     web UI
+  /api/search?q=...     merged search across providers (relevance-ranked)
+  /api/scan?url=...     auto-routes to the right provider
+  /api/vlc?url=&title=  launch VLC on the PC that hosts this server
 """
 
 import re, sys, os, json, html as _html, argparse
+import subprocess, shutil
 from urllib.parse import urljoin, urldefrag, urlparse, quote_plus
 from collections import OrderedDict
 import httpx
@@ -52,6 +55,7 @@ DOWNLOAD_TEXT_HINTS = re.compile(
 MEDIA_EXT = re.compile(r"\.(mp4|mkv|webm|mov|m4v|avi|m3u8|mpd|ts)(?:\?.*)?$", re.IGNORECASE)
 URL_RE = re.compile(r"""https?://[^\s"'<>\\]+""", re.IGNORECASE)
 _INTERNAL_HOSTS = {"new3.multicloudlinks.com", "multicloudlinks.com"}
+
 
 # ---------------------------------------------------------------------------
 # HTTP helpers
@@ -156,7 +160,8 @@ def search_india4movies(query, timeout=15.0):
             u = _safe_urljoin(SITE_BASE, href)
             if u and title and u not in seen:
                 seen.add(u)
-                results.append({"title": title, "url": u, "image": image})
+                results.append({"title": title, "url": u, "image": image,
+                                "provider": "india4movies"})
     return results[:30]
 
 
@@ -301,10 +306,9 @@ def extract_metadata(html, base_url):
 
 
 # ===========================================================================
-# PROVIDER 2 — MKVCinemas (filesdl → mkvcloud → /m.php → R2)
+# PROVIDER 2 — MKVCinemas
 # ===========================================================================
 def _get_cc(url, referer=None, follow=False, timeout=20):
-    """curl_cffi GET — the Chrome impersonation defeats filesdl.live Cloudflare."""
     if not HAS_CURL:
         raise RuntimeError("curl_cffi not installed")
     headers = {}
@@ -312,6 +316,35 @@ def _get_cc(url, referer=None, follow=False, timeout=20):
         headers["Referer"] = referer
     return cc_requests.get(url, headers=headers, impersonate="chrome124",
                            timeout=timeout, allow_redirects=follow)
+
+
+def search_mkvcinemas(query, timeout=20.0):
+    """Query mkvcinemas4.net WordPress search."""
+    url = f"https://mkvcinemas4.net/?s={quote_plus(query)}"
+    try:
+        r = _get_cc(url, follow=True, timeout=timeout)
+    except Exception:
+        return []
+    if r.status_code != 200 or not HAS_SELECTOLAX:
+        return []
+    results, seen = [], set()
+    tree = HTMLParser(r.text)
+    for art in tree.css("article, .post"):
+        a = (art.css_first("h1.entry-title a") or
+             art.css_first("h2.entry-title a") or
+             art.css_first("a"))
+        if not a:
+            continue
+        href = a.attributes.get("href", "")
+        title = _html.unescape(a.text(separator=" ").strip())
+        img = art.css_first("img")
+        image = img.attributes.get("src", "") if img else ""
+        u = _safe_urljoin("https://mkvcinemas4.net/", href)
+        if u and title and u not in seen:
+            seen.add(u)
+            results.append({"title": title, "url": u, "image": image,
+                            "provider": "mkvcinemas"})
+    return results[:30]
 
 
 def extract_filesdl_url(post_html, post_url):
@@ -323,7 +356,6 @@ def extract_filesdl_url(post_html, post_url):
 
 
 def parse_filesdl_anchors(filesdl_html):
-    """Return 18-anchor list grouped into 6 quality triples."""
     anchor_re = re.compile(
         r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', re.I | re.S)
     rows = []
@@ -401,7 +433,7 @@ def scan_mkvcinemas(post_url):
         for mirror in g["mirrors"]:
             url = mirror["url"]
             if "mkvcloud.net" not in url:
-                continue  # Cloudflare-gated mirrors; skip for now
+                continue
             try:
                 mv = _get_cc(url, referer=filesdl_url, follow=True)
                 if mv.status_code != 200:
@@ -426,7 +458,40 @@ def scan_mkvcinemas(post_url):
 
 
 # ===========================================================================
-# Provider dispatcher — /api/scan automatically picks the right resolver
+# PC VLC launcher
+# ===========================================================================
+def _find_vlc():
+    for p in (r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+              r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe",
+              "/usr/bin/vlc", "/usr/local/bin/vlc",
+              "/Applications/VLC.app/Contents/MacOS/VLC"):
+        if os.path.isfile(p):
+            return p
+    return shutil.which("vlc")
+
+
+def launch_vlc(url, title=""):
+    vlc = _find_vlc()
+    if not vlc:
+        return False, "VLC not found on the server host"
+    args = [vlc, "--no-video-title-show", url]
+    if title:
+        args = [vlc, f"--meta-title={title}", "--no-video-title-show", url]
+    try:
+        flags = 0
+        if os.name == "nt":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen(args, creationflags=flags,
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL)
+        return True, "VLC launched"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+# ===========================================================================
+# Provider dispatch + relevance-ranked search
 # ===========================================================================
 def detect_provider(url):
     host = urlparse(url).netloc.lower()
@@ -438,8 +503,6 @@ def detect_provider(url):
 
 
 def scan_url(url):
-    """Unified scan — returns {metadata, links} where each link has
-    {url, text, stream: {primary, direct}}."""
     provider = detect_provider(url)
 
     if provider == "mkvcinemas":
@@ -450,12 +513,8 @@ def scan_url(url):
                 links.append({
                     "url": s["via"],
                     "text": f"{q['quality']} · {s['server']}",
-                    "stream": {
-                        "primary": s["via"],
-                        "direct": s["direct"],
-                    },
+                    "stream": {"primary": s["via"], "direct": s["direct"]},
                 })
-        # post page metadata
         try:
             r = _get_cc(url, follow=True)
             meta = extract_metadata(r.text, url)
@@ -463,7 +522,6 @@ def scan_url(url):
             meta = {"url": url}
         return {"metadata": meta, "links": links}
 
-    # default: india4movies
     html = fetch_html(url)
     meta = extract_metadata(html, url)
     links = []
@@ -473,33 +531,40 @@ def scan_url(url):
     return {"metadata": meta, "links": links}
 
 
+def _relevance(title, query):
+    """Higher is better. Prefers exact phrase / word-boundary match."""
+    t = title.lower()
+    q = query.lower().strip()
+    if not q:
+        return 0
+    score = 0
+    if q in t:
+        score += 100
+        if t.startswith(q):
+            score += 50
+    for word in q.split():
+        if word in t:
+            score += 15
+    return score
+
+
 def search_all(query):
-    """Search both providers — india4movies first (existing), then mkvcinemas."""
-    results = search_india4movies(query)
-    # MKVCinemas search — simple WP search endpoint
-    try:
-        r = _get_cc(f"https://mkvcinemas4.net/?s={quote_plus(query)}", follow=True)
-        if r.status_code == 200 and HAS_SELECTOLAX:
-            tree = HTMLParser(r.text)
-            seen = {x["url"] for x in results}
-            for art in tree.css("article, .post"):
-                a = (art.css_first("h1.entry-title a") or
-                     art.css_first("h2.entry-title a") or
-                     art.css_first("a"))
-                if not a:
-                    continue
-                href = a.attributes.get("href", "")
-                title = _html.unescape(a.text(separator=" ").strip())
-                img = art.css_first("img")
-                image = img.attributes.get("src", "") if img else ""
-                u = _safe_urljoin("https://mkvcinemas4.net/", href)
-                if u and title and u not in seen:
-                    seen.add(u)
-                    results.append({"title": title, "url": u,
-                                    "image": image, "provider": "mkvcinemas"})
-    except Exception:
-        pass
-    return results[:50]
+    """Search all providers, then interleave by relevance."""
+    all_results = []
+    for r in search_india4movies(query):
+        r["provider"] = "india4movies"
+        r["_score"] = _relevance(r.get("title", ""), query)
+        all_results.append(r)
+    for r in search_mkvcinemas(query):
+        r["_score"] = _relevance(r.get("title", ""), query)
+        all_results.append(r)
+
+    # stable sort by score desc, then by provider interleave for ties
+    all_results.sort(key=lambda x: (-x["_score"],
+                                    0 if x.get("provider") == "india4movies" else 1))
+    for r in all_results:
+        r.pop("_score", None)
+    return all_results[:50]
 
 
 # ===========================================================================
@@ -513,7 +578,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <title>Movie Scraper + Player</title>
 <style>
   :root { --bg:#0d0d0d; --surface:#1a1a1a; --border:#2a2a2a; --text:#f0f0f0;
-          --muted:#a0a0a0; --accent:#f97316; --green:#22c55e; --blue:#3b82f6; }
+          --muted:#a0a0a0; --accent:#f97316; --green:#22c55e; --blue:#3b82f6;
+          --purple:#8b5cf6; }
   * { box-sizing:border-box; margin:0; padding:0; }
   body { font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
          background:var(--bg); color:var(--text); min-height:100vh; padding:16px;
@@ -541,9 +607,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .results-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr));
                   gap:12px; }
   .result-card { background:var(--surface); border-radius:10px; overflow:hidden;
-                 cursor:pointer; display:flex; flex-direction:column; }
+                 cursor:pointer; display:flex; flex-direction:column; position:relative; }
   .result-card img { width:100%; aspect-ratio:2/3; object-fit:cover; background:#000; }
   .result-card .title { padding:8px 10px; font-size:12px; line-height:1.3; }
+  .result-card .badge { position:absolute; top:6px; left:6px; font-size:10px;
+                        font-weight:700; padding:2px 6px; border-radius:4px;
+                        background:rgba(0,0,0,.75); color:#fff; }
+  .badge.i4m { color:#f97316; }
+  .badge.mkv { color:#8b5cf6; }
   .meta-card { background:var(--surface); border-radius:10px; padding:14px;
                display:flex; gap:12px; flex-wrap:wrap; }
   .meta-card img { width:100px; height:150px; object-fit:cover; border-radius:6px; }
@@ -557,12 +628,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .link-row .label { font-weight:600; font-size:14px; word-break:break-word; }
   .link-row .direct { font-family:ui-monospace,monospace; font-size:11px;
                       color:var(--green); word-break:break-all; margin-top:4px; }
-  .link-row .actions { display:flex; gap:8px; }
+  .link-row .actions { display:flex; gap:6px; flex-wrap:wrap; }
   .btn-sm { padding:8px 14px; border:0; border-radius:8px; font-size:12px;
             font-weight:700; cursor:pointer; text-decoration:none;
             display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
   .btn-web { background:var(--green); color:#000; }
   .btn-ns  { background:var(--blue);  color:#fff; }
+  .btn-pc  { background:var(--purple); color:#fff; }
   .empty { color:var(--muted); text-align:center; padding:40px 20px; }
 </style>
 </head>
@@ -614,7 +686,10 @@ async function doSearch() {
     if (!data.results || !data.results.length) { setMsg('No results.', true); return; }
     let html = '<div class="results-grid">';
     data.results.forEach((res, i) => {
+      const badgeClass = res.provider === 'mkvcinemas' ? 'mkv' : 'i4m';
+      const badgeLabel = res.provider === 'mkvcinemas' ? 'MKV' : 'I4M';
       html += `<div class="result-card" onclick="openResult(${i})">
+        <span class="badge ${badgeClass}">${badgeLabel}</span>
         <img src="${escapeHtml(res.image || '')}" loading="lazy">
         <div class="title">${escapeHtml(res.title)}</div>
       </div>`;
@@ -661,6 +736,7 @@ async function openResult(idx) {
           <div class="actions">
             ${playable?`<button class="btn-sm btn-web" onclick="playLink(${i})">▶ Web</button>`:''}
             ${playable?`<a class="btn-sm btn-ns" href="${escapeHtml(intentHref)}" target="_blank">▶ NS</a>`:''}
+            ${playable?`<button class="btn-sm btn-pc" onclick="playOnPc(${i})">🖥️ PC</button>`:''}
           </div></li>`;
       });
       html += '</ul>';
@@ -670,7 +746,7 @@ async function openResult(idx) {
       html += '<div class="empty">No download links found.</div>';
     }
     document.getElementById('detail').innerHTML = html;
-    setMsg('✓ ' + data.links.length + ' links — click ▶ Web or ▶ NS');
+    setMsg('✓ ' + data.links.length + ' links — click ▶ Web, ▶ NS, or 🖥️ PC');
   } catch (e) { setMsg('Error: ' + e.message, true); }
 }
 function playLink(idx) {
@@ -680,6 +756,22 @@ function playLink(idx) {
   if (!url) return;
   initPlayer(url, (window._meta && window._meta.title) || l.text || '');
   document.querySelector('.player-box').scrollIntoView({behavior:'smooth'});
+}
+function playOnPc(idx) {
+  const l = window._links[idx];
+  const s = l.stream || {};
+  const url = s.direct || s.primary;
+  if (!url) return;
+  const title = (window._meta && window._meta.title) || l.text || '';
+  setMsg('Launching VLC on the server PC…', false, true);
+  fetch('/api/vlc?url=' + encodeURIComponent(url) +
+        '&title=' + encodeURIComponent(title))
+    .then(r => r.json())
+    .then(d => {
+      if (d.ok) setMsg('✓ VLC launched on PC — check your taskbar');
+      else setMsg('VLC failed: ' + d.message, true);
+    })
+    .catch(e => setMsg('Request failed: ' + e.message, true));
 }
 </script>
 </body>
@@ -719,6 +811,17 @@ def run_server(port, host):
         except Exception as e:
             return jsonify({"error": str(e)}), 502
         return jsonify(data)
+
+    @app.route("/api/vlc")
+    def api_vlc():
+        url = request.args.get("url", "").strip()
+        title = request.args.get("title", "").strip()
+        if not url:
+            return jsonify({"ok": False, "error": "missing url"}), 400
+        if not url.lower().startswith(("http://", "https://")):
+            return jsonify({"ok": False, "error": "url must be http(s)"}), 400
+        ok, msg = launch_vlc(url, title)
+        return jsonify({"ok": ok, "message": msg}), (200 if ok else 500)
 
     print(f"Starting server on {host}:{port}")
     app.run(host=host, port=port, threaded=True)
